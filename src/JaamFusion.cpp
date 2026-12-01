@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <ArduinoWebsockets.h>
+#include <Preferences.h>
 #include <sys/time.h>
 #include <algorithm>
 
@@ -1092,15 +1093,10 @@ void onMessageCallback(WebsocketsMessage msg) {
     if (type == TYPE_NOTIFICATIONS_BATCH) {
         LOG.printf("[WEBSOCKET] TYPE_NOTIFICATIONS_BATCH received\n");
 
-        if (len < HEADER_SZ) {
-            LOG.printf("[ERROR] TYPE_NOTIFICATIONS_BATCH: frame too short (%u)\n", (unsigned)len);
-            requestWebsocketReconnect();
-            return;
-        }
+        // [lux17] за правилами сервісу битий кадр просто пропускаємо, з'єднання не рвемо
         bodyLen = len - HEADER_SZ;
         if (bodyLen == 0 || (bodyLen % RECORD_SZ) != 0) {
-            LOG.printf("[ERROR] TYPE_NOTIFICATIONS_BATCH: bad bodyLen %u\n", (unsigned)bodyLen);
-            requestWebsocketReconnect();
+            LOG.printf("[WEBSOCKET] TYPE_NOTIFICATIONS_BATCH: skipped, bodyLen %u\n", (unsigned)bodyLen);
             return;
         }
 
@@ -1158,20 +1154,20 @@ void onMessageCallback(WebsocketsMessage msg) {
     if (type == TYPE_ALERTS_BATCH) {
         LOG.printf("[WEBSOCKET] TYPE_ALERTS_BATCH received\n");
 
+        // [lux17] битий кадр пропускаємо без розриву; порожнє тіло - валідний стан "тривог немає"
         if (len < HEADER_SZ + HASH_SZ) {
-            LOG.printf("[ERROR] TYPE_ALERTS_BATCH: frame too short (%u)\n", (unsigned)len);
-            requestWebsocketReconnect();
+            LOG.printf("[WEBSOCKET] TYPE_ALERTS_BATCH: skipped, frame too short (%u)\n", (unsigned)len);
             return;
         }
         bodyLen = len - HEADER_SZ - HASH_SZ;
-        if (bodyLen == 0 || (bodyLen % RECORD_SZ) != 0) {
-            LOG.printf("[ERROR] TYPE_ALERTS_BATCH: bad bodyLen %u\n", (unsigned)bodyLen);
-            requestWebsocketReconnect();
+        if ((bodyLen % RECORD_SZ) != 0) {
+            LOG.printf("[WEBSOCKET] TYPE_ALERTS_BATCH: skipped, bad bodyLen %u\n", (unsigned)bodyLen);
             return;
         }
 
-        uint16_t actualHash = (static_cast<uint16_t>(data[1]) << 8) | data[2];
-        uint16_t prevHash   = (static_cast<uint16_t>(data[3]) << 8) | data[4];
+        // [lux17] у сервісі data_service_v1 хеші little-endian (у старому data_fusion_v1 були big-endian)
+        uint16_t actualHash = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+        uint16_t prevHash   = static_cast<uint16_t>(data[3]) | (static_cast<uint16_t>(data[4]) << 8);
         LOG.printf("[WEBSOCKET] hash check, local: [0x%04X] prev: [0x%04X], actual: [0x%04X]\n",
                    alertsHash, prevHash, actualHash);
 
@@ -1535,7 +1531,9 @@ void onEventsCallback(WebsocketsEvent event, String data) {
         if (wsManualReconnect) {
             wsManualReconnect = false;
         } else if (wsConnectedAt != 0) {
-            scheduleReconnect(reason == websockets::CloseReason_PolicyViolation);
+            // [lux17] 1008 (bad_hello/ip_blocked) і коди 4403/4410 бібліотека віддає як CloseReason_None:
+            // у всіх цих випадках стукати часто не можна - одразу максимальна затримка
+            scheduleReconnect(reason == websockets::CloseReason_PolicyViolation || reason == websockets::CloseReason_None);
         }
         LOG.printf("[MEMORY] Heap after close: %u\n", ESP.getFreeHeap());
     } else if (event == WebsocketsEvent::GotPing) {
@@ -1556,6 +1554,32 @@ void scheduleReconnect(bool policyClose) {
     LOG.printf("[WEBSOCKET] next connect attempt in %u s (stable=%d, policyClose=%d)\n", (delayMs + 500) / 1000, stable, policyClose);
 }
 
+// [lux17] Постійний UUID екземпляра для hello (8-4-4-4-12 hex). Генерується один раз і зберігається в NVS:
+// новий id при кожному запуску сервер рахує сотнями різних клієнтів.
+static const char* getClientId() {
+    static char clientId[37] = {0};
+    if (clientId[0]) return clientId;
+    Preferences prefs;
+    prefs.begin("luxws", false);
+    String stored = prefs.getString("client_id", "");
+    if (stored.length() == 36) {
+        strlcpy(clientId, stored.c_str(), sizeof(clientId));
+    } else {
+        uint32_t r0 = esp_random(), r1 = esp_random(), r2 = esp_random(), r3 = esp_random();
+        snprintf(clientId, sizeof(clientId), "%08x-%04x-%04x-%04x-%04x%08x",
+                 (unsigned)r0,
+                 (unsigned)(r1 >> 16),
+                 (unsigned)(0x4000 | (r1 & 0x0FFF)),          // версія 4
+                 (unsigned)(0x8000 | ((r2 >> 16) & 0x3FFF)),  // варіант RFC 4122
+                 (unsigned)(r2 & 0xFFFF),
+                 (unsigned)r3);
+        prefs.putString("client_id", clientId);
+        LOG.printf("[WEBSOCKET] new client_id generated\n");
+    }
+    prefs.end();
+    return clientId;
+}
+
 void socketConnect() {
     LOG.printf("[WEBSOCKET] connection start...\n");
     // Старе з'єднання (якщо є) закриється тут і не має рахуватися ще раз. Але якщо воно було стабільним
@@ -1571,12 +1595,23 @@ void socketConnect() {
     websocket.onMessage(onMessageCallback);
     websocket.onEvent(onEventsCallback);
     long startTime = millis();
+    // [lux17] сервіс даних для сторонніх клієнтів; потрібен змістовний User-Agent.
+    // Кастомні заголовки бібліотека зберігає між підключеннями, тому додаємо один раз.
+    static bool wsHeadersAdded = false;
+    if (!wsHeadersAdded) {
+        char userAgent[120];
+        snprintf(userAgent, sizeof(userAgent), "JAAM-Fusion-Lux/%s (+%s)", fwUpdate.getCurrentVersion(), JAAM_SERVICE_WEBSITE);
+        websocket.addHeader("User-Agent", userAgent);
+        wsHeadersAdded = true;
+    }
     char webSocketUrl[100];
-    sprintf(
+    snprintf(
         webSocketUrl,
-        "ws://%s:%d/data_fusion_v1",
+        sizeof(webSocketUrl),
+        "ws://%s:%d%s",
         settings.getString(WS_SERVER_HOST),
-        settings.getInt(WS_SERVER_PORT)
+        settings.getInt(WS_SERVER_PORT),
+        JAAM_SERVICE_PATH
     );
     LOG.printf("[WEBSOCKET] url:%s\n", webSocketUrl);
     websocket.connect(webSocketUrl);
@@ -1592,26 +1627,22 @@ void socketConnect() {
             wsLostShown = false;
         }
         LOG.printf("[WEBSOCKET] connection time - %d ms\n", millis() - startTime);
-        char chipIdInfo[25];
-        snprintf(chipIdInfo, sizeof(chipIdInfo), "chip_id:%s", chipID);
-        LOG.printf("[WEBSOCKET] %s\n", chipIdInfo);
-        websocket.send(chipIdInfo);
-        char firmwareInfo[100];
-        snprintf(firmwareInfo, sizeof(firmwareInfo), "firmware:%s_%s", fwUpdate.getCurrentVersion(), settings.getString(ID));
-        LOG.printf("[WEBSOCKET] %s\n", firmwareInfo);
-        websocket.send(firmwareInfo);
-        char userInfo[250];
-        JsonDocument userInfoJson;
-        userInfoJson["legacy"] = settings.getInt(HARDWARE);
-        // The chip model, reported by the chip itself. Until now the server could only guess it from
-        // the -s3/-c3 suffix of the version string, so builds without that suffix read as plain ESP32
-        // and the answer depended on the firmware build rather than on the hardware.
-        userInfoJson["chip"] = ESP.getChipModel();
-        userInfoJson["rev"] = ESP.getChipRevision();
-        snprintf(userInfo, sizeof(userInfo), "user_info:%s", userInfoJson.as<String>().c_str());
-        LOG.printf("[WEBSOCKET] %s\n", userInfo);
-        websocket.send(userInfo);
-        websocket.ping("A");
+        // [lux17] єдине повідомлення клієнта: hello (протягом 10 с після з'єднання). Без chip_id/MAC.
+        char helloMsg[400];
+        {
+            JsonDocument helloJson;
+            helloJson["service_id"] = JAAM_SERVICE_ID;
+            helloJson["client_id"]  = getClientId();
+            helloJson["name"]       = JAAM_SERVICE_NAME;
+            helloJson["website"]    = JAAM_SERVICE_WEBSITE;
+            helloJson["contact"]    = JAAM_SERVICE_CONTACT;
+            helloJson["version"]    = fwUpdate.getCurrentVersion();
+            String helloBody;
+            serializeJson(helloJson, helloBody);
+            snprintf(helloMsg, sizeof(helloMsg), "hello:%s", helloBody.c_str());
+        }
+        LOG.printf("[WEBSOCKET] %s\n", helloMsg);
+        websocket.send(helloMsg);
         lastWebsocketConnectTime  = millis();
         wsConnectedAt = lastWebsocketConnectTime ? lastWebsocketConnectTime : 1;
         wsAttempt = 0;

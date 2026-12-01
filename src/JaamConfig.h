@@ -176,6 +176,15 @@ static constexpr size_t   RECORD_LZ         = 3;            // 2B region_id + 1B
 static constexpr size_t   RECORD_FW         = 5;            // 1B major + 1B minor + 1B patch + 2B beta
 static constexpr size_t   HASH_SZ           = 4;            // 2B actual + 2B prev
 
+// --- [lux17] Сервіс даних JAAM для сторонніх клієнтів (з 01.12.2026, https://info.jaam.net.ua) ---
+// Шлях /data_service_v1: лише тривоги (0xA1 стан, 0xA2 події). Перший і єдиний текстовий пакет клієнта - hello:{...}.
+// Дані: JAAM (jaam.net.ua), ліцензія CC BY-NC 4.0, лише некомерційне використання.
+#define JAAM_SERVICE_PATH       "/data_service_v1"
+#define JAAM_SERVICE_ID         "jaam-fusion-lux-rsa76d"     // один на весь сервіс, закріплюється за першим підключенням
+#define JAAM_SERVICE_NAME       "JAAM Fusion Lux (unofficial firmware)"
+#define JAAM_SERVICE_WEBSITE    "https://github.com/Rsa76d/jaam_fusion"
+#define JAAM_SERVICE_CONTACT    "Rsa76d@gmail.com"
+
 // --- Region to LED mapping (fixed, задається один раз) ---
 constexpr int MAX_REGIONS = 171;                            // Кількість регіонів
 constexpr int MAX_LEDS_STRIP_MAIN = 500;                    // Максимальна кількість LED на strip_main
