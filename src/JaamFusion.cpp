@@ -3286,6 +3286,24 @@ void weatherProcess() {
         int idx = getRegionFlatIdx(WEATHER_POINTS[i].region_id);
         if (idx >= 0 && idx < (int)(MAX_REGIONS + 1)) temperatureFlat[idx] = weatherEncodeTemperature(temps[i]);
     }
+    // [lux19] Райони (sub=true) без власної точки беруть температуру своєї області:
+    // у DISTRICTS область іде першою, далі її райони; sub=false починає нову групу.
+    {
+        uint8_t parentTemp = TEMP_NO_DATA;
+        for (size_t d = 0; d < MAX_REGIONS; ++d) {
+            if (DISTRICTS[d].id == 0) continue;
+            int fi = getRegionFlatIdx((uint16_t)DISTRICTS[d].id);
+            if (fi < 0 || fi >= (int)(MAX_REGIONS + 1)) {
+                if (!DISTRICTS[d].sub) parentTemp = TEMP_NO_DATA;
+                continue;
+            }
+            if (!DISTRICTS[d].sub) {
+                parentTemp = temperatureFlat[fi];
+            } else if (temperatureFlat[fi] == TEMP_NO_DATA && parentTemp != TEMP_NO_DATA) {
+                temperatureFlat[fi] = parentTemp;
+            }
+        }
+    }
     LOG.printf("[WEATHER] updated: %d/%u regions\n", ok, (unsigned)WEATHER_POINTS_COUNT);
     haveData    = true;
     lastOkAt    = millis();
