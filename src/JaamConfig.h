@@ -185,6 +185,13 @@ static constexpr size_t   HASH_SZ           = 4;            // 2B actual + 2B pr
 #define JAAM_SERVICE_WEBSITE    "https://github.com/Rsa76d/jaam_fusion"
 #define JAAM_SERVICE_CONTACT    "Rsa76d@gmail.com"
 
+// --- [lux18] Погода з Open-Meteo (CC BY 4.0, некомерційне використання) ---
+static constexpr uint32_t WEATHER_INTERVAL_MS   = 15UL * 60UL * 1000UL;   // дані в джерелі оновлюються раз на 15 хв
+static constexpr uint32_t WEATHER_RETRY_MS      = 2UL * 60UL * 1000UL;    // повтор після помилки/нестачі пам'яті
+static constexpr uint32_t WEATHER_FIRST_MS      = 45UL * 1000UL;          // перший запит після старту
+static constexpr uint32_t WEATHER_STALE_MS      = 3UL * 60UL * 60UL * 1000UL; // старі дані не показуємо
+static constexpr uint32_t WEATHER_MIN_HEAP      = 50000;                  // TLS потребує ~45 КБ суцільного блоку
+
 // --- Region to LED mapping (fixed, задається один раз) ---
 constexpr int MAX_REGIONS = 171;                            // Кількість регіонів
 constexpr int MAX_LEDS_STRIP_MAIN = 500;                    // Максимальна кількість LED на strip_main

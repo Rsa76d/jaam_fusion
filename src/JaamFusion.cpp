@@ -2,6 +2,7 @@
 #include <ArduinoJson.h>
 #include <ArduinoWebsockets.h>
 #include <Preferences.h>
+#include <HTTPClient.h>
 #include <sys/time.h>
 #include <algorithm>
 
@@ -35,6 +36,7 @@
 #include "JaamHardware.h"
 #include "JaamFirmwareUpdate.h"
 #include "JaamSiren.h"
+#include "JaamWeather.h"
 
 using namespace websockets;
 
@@ -1039,6 +1041,73 @@ void analyzeAlertChanges(const std::vector<AlertDiff>& diffs) {
 
 }
 
+// [lux18] Спільна частина оновлення погоди: авто-межі температури, домашній район, перемальовування.
+// Викликається і після пакета TYPE_WEATHER_BATCH (старий сервер), і після запиту до Open-Meteo.
+static void applyWeatherData() {
+    // Оновлюємо кеш авто-меж температури (медіана + вікно 20°C з якорями)
+    // Збираємо наявні температури зі flat-масиву (пропускаємо TEMP_NO_DATA)
+    int tempBuffer[MAX_REGIONS];
+    int present = 0;
+    int actualMin = 1000;
+    int actualMax = -1000;
+    for (size_t i = 0; i < currentMap.size; ++i) {
+        if (temperatureFlat[i] == TEMP_NO_DATA) continue;
+        int t = decodeTemperature(temperatureFlat[i]);
+        tempBuffer[present++] = t;
+        if (t < actualMin) actualMin = t;
+        if (t > actualMax) actualMax = t;
+    }
+
+    if (present == 0) {
+        weatherAutoBoundsValid = false;
+    } else if (present == 1) {
+        // Один регіон — вікно ±10°C
+        int t = tempBuffer[0];
+        weatherAutoMinTemp = constrain(t - 10, -40, 40);
+        weatherAutoMaxTemp = constrain(t + 10, -40, 40);
+        weatherAutoBoundsValid = true;
+    } else {
+        // Сортуємо для знаходження медіани
+        std::sort(tempBuffer, tempBuffer + present);
+        int median = tempBuffer[present / 2];
+        // Асиметричне вікно залежно від діапазону медіани
+        int windowDown, windowUp;
+        if (median < 0) {
+            // Мороз: менше вниз, більше вгору → фактичні температури в холодному спектрі
+            windowDown = 5;
+            windowUp = 15;
+        } else if (median > 20) {
+            // Спека: більше вниз, менше вгору → фактичні температури в теплому спектрі
+            windowDown = 15;
+            windowUp = 5;
+        } else {
+            // Помірний діапазон: симетрично ±10°C
+            windowDown = 10;
+            windowUp = 10;
+        }
+        int targetMin = median - windowDown;
+        int targetMax = median + windowUp;
+        // Якорі: розширюємо вікно, якщо реальні дані виходять за нього
+        if (actualMin < targetMin) targetMin = actualMin;
+        if (actualMax > targetMax) targetMax = actualMax;
+        // Запобіжник: якщо всі температури однакові
+        if (targetMax == targetMin) {
+            targetMax += 1;
+            targetMin -= 1;
+        }
+        weatherAutoMinTemp = constrain(targetMin, -40, 40);
+        weatherAutoMaxTemp = constrain(targetMax, -40, 40);
+        weatherAutoBoundsValid = true;
+    }
+
+    int homeTempIdx = getRegionFlatIdx(settings.getInt(HOME_DISTRICT));
+    uint8_t encodedTemp = (homeTempIdx >= 0 && temperatureFlat[homeTempIdx] != TEMP_NO_DATA)
+                          ? temperatureFlat[homeTempIdx] : 0x00;
+    int homeTemp = decodeTemperature(encodedTemp);
+    api.setHomeDistrictTemp(homeTemp);
+    adaptStripColorsAndBrightness();
+}
+
 void onMessageCallback(WebsocketsMessage msg) {
     checkFreeHeap("Websockets onMessageCallback");
 
@@ -1345,68 +1414,7 @@ void onMessageCallback(WebsocketsMessage msg) {
             ptr += RECORD_LZ; // перехід до наступного запису (2B region_id + 1B flags8)
         }
 
-        // Оновлюємо кеш авто-меж температури (медіана + вікно 20°C з якорями)
-        // Збираємо наявні температури зі flat-масиву (пропускаємо TEMP_NO_DATA)
-        int tempBuffer[MAX_REGIONS];
-        int present = 0;
-        int actualMin = 1000;
-        int actualMax = -1000;
-        for (size_t i = 0; i < currentMap.size; ++i) {
-            if (temperatureFlat[i] == TEMP_NO_DATA) continue;
-            int t = decodeTemperature(temperatureFlat[i]);
-            tempBuffer[present++] = t;
-            if (t < actualMin) actualMin = t;
-            if (t > actualMax) actualMax = t;
-        }
-
-        if (present == 0) {
-            weatherAutoBoundsValid = false;
-        } else if (present == 1) {
-            // Один регіон — вікно ±10°C
-            int t = tempBuffer[0];
-            weatherAutoMinTemp = constrain(t - 10, -40, 40);
-            weatherAutoMaxTemp = constrain(t + 10, -40, 40);
-            weatherAutoBoundsValid = true;
-        } else {
-            // Сортуємо для знаходження медіани
-            std::sort(tempBuffer, tempBuffer + present);
-            int median = tempBuffer[present / 2];
-            // Асиметричне вікно залежно від діапазону медіани
-            int windowDown, windowUp;
-            if (median < 0) {
-                // Мороз: менше вниз, більше вгору → фактичні температури в холодному спектрі
-                windowDown = 5;
-                windowUp = 15;
-            } else if (median > 20) {
-                // Спека: більше вниз, менше вгору → фактичні температури в теплому спектрі
-                windowDown = 15;
-                windowUp = 5;
-            } else {
-                // Помірний діапазон: симетрично ±10°C
-                windowDown = 10;
-                windowUp = 10;
-            }
-            int targetMin = median - windowDown;
-            int targetMax = median + windowUp;
-            // Якорі: розширюємо вікно, якщо реальні дані виходять за нього
-            if (actualMin < targetMin) targetMin = actualMin;
-            if (actualMax > targetMax) targetMax = actualMax;
-            // Запобіжник: якщо всі температури однакові
-            if (targetMax == targetMin) {
-                targetMax += 1;
-                targetMin -= 1;
-            }
-            weatherAutoMinTemp = constrain(targetMin, -40, 40);
-            weatherAutoMaxTemp = constrain(targetMax, -40, 40);
-            weatherAutoBoundsValid = true;
-        }
-
-        int homeTempIdx = getRegionFlatIdx(settings.getInt(HOME_DISTRICT));
-        uint8_t encodedTemp = (homeTempIdx >= 0 && temperatureFlat[homeTempIdx] != TEMP_NO_DATA)
-                              ? temperatureFlat[homeTempIdx] : 0x00;
-        int homeTemp = decodeTemperature(encodedTemp);
-        api.setHomeDistrictTemp(homeTemp);
-        adaptStripColorsAndBrightness();
+        applyWeatherData();
     }
 
     if(type == TYPE_ENERGY_BATCH) {
@@ -3204,6 +3212,87 @@ void websocketProcess() {
     }
 }
 
+// [lux18] Погода з Open-Meteo: один HTTPS-запит раз на 15 хв, дані кладуться в temperatureFlat
+// і далі йдуть тим самим шляхом, що й пакет погоди від сервера (applyWeatherData).
+// Дані старші за WEATHER_STALE_MS не показуються. Атрибуція: Weather data by Open-Meteo.com (CC BY 4.0).
+static int weatherFetchOpenMeteo(float* out, size_t n) {
+    char url[900];
+    weatherBuildUrl(url, sizeof(url));
+    WiFiClientSecure client;
+    client.setInsecure();   // як і в оновленні прошивки: перевірка сертифіката не робиться, дані не секретні
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(8000);
+    http.useHTTP10(true);   // без chunked, щоб розбирати потік напряму
+    char userAgent[120];
+    snprintf(userAgent, sizeof(userAgent), "JAAM-Fusion-Lux/%s (+%s)", fwUpdate.getCurrentVersion(), JAAM_SERVICE_WEBSITE);
+    http.setUserAgent(userAgent);
+    if (!http.begin(client, url)) {
+        LOG.printf("[WEATHER] http.begin failed\n");
+        return -1;
+    }
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+        LOG.printf("[WEATHER] HTTP %d\n", code);
+        http.end();
+        return -1;
+    }
+    int ok = weatherParse(http.getStream(), out, n);
+    http.end();
+    return ok;
+}
+
+void weatherProcess() {
+    static bool     started       = false;
+    static bool     haveData      = false;
+    static uint32_t nextFetchAt   = 0;
+    static uint32_t lastOkAt      = 0;
+    uint32_t now = millis();
+
+    if (!wifi.isConnected()) return;
+    if (!started) {
+        started = true;
+        nextFetchAt = now + WEATHER_FIRST_MS;
+        return;
+    }
+
+    // Дані протермінувались: прибираємо, щоб карта не показувала стару температуру як поточну
+    if (haveData && (uint32_t)(now - lastOkAt) > WEATHER_STALE_MS) {
+        LOG.printf("[WEATHER] data is stale, cleared\n");
+        memset(temperatureFlat, TEMP_NO_DATA, sizeof(temperatureFlat));
+        haveData = false;
+        applyWeatherData();
+    }
+
+    if ((int32_t)(now - nextFetchAt) < 0) return;
+
+    if (ESP.getMaxAllocHeap() < WEATHER_MIN_HEAP) {
+        LOG.printf("[WEATHER] not enough heap for TLS (max block %u), retry later\n", (unsigned)ESP.getMaxAllocHeap());
+        nextFetchAt = now + WEATHER_RETRY_MS;
+        return;
+    }
+
+    float temps[WEATHER_POINTS_COUNT];
+    int ok = weatherFetchOpenMeteo(temps, WEATHER_POINTS_COUNT);
+    if (ok <= 0) {
+        LOG.printf("[WEATHER] fetch failed, retry in %u s\n", (unsigned)(WEATHER_RETRY_MS / 1000));
+        nextFetchAt = millis() + WEATHER_RETRY_MS;
+        return;
+    }
+
+    memset(temperatureFlat, TEMP_NO_DATA, sizeof(temperatureFlat));
+    for (size_t i = 0; i < WEATHER_POINTS_COUNT; ++i) {
+        if (isnan(temps[i])) continue;
+        int idx = getRegionFlatIdx(WEATHER_POINTS[i].region_id);
+        if (idx >= 0 && idx < (int)(MAX_REGIONS + 1)) temperatureFlat[idx] = weatherEncodeTemperature(temps[i]);
+    }
+    LOG.printf("[WEATHER] updated: %d/%u regions\n", ok, (unsigned)WEATHER_POINTS_COUNT);
+    haveData    = true;
+    lastOkAt    = millis();
+    nextFetchAt = lastOkAt + WEATHER_INTERVAL_MS;
+    applyWeatherData();
+}
+
 void memoryProcess() {
     static uint32_t loopCount = 1;
     SystemInfo info = getSystemInfo();
@@ -4055,6 +4144,7 @@ void setup() {
     async.setInterval([]{ wifi.process(); }, WIFI_CHECK_INTERVAL);
 #if !defined(TEST_ANIMATION)
     async.setInterval(websocketProcess, WEBSOCKET_CHECK_INTERVAL);;
+    async.setInterval(weatherProcess, 30000); // [lux18] погода з Open-Meteo (запит раз на 15 хв усередині)
 #endif
     async.setInterval(timeProcess, TIME_CHECK_INTERVAL);
     async.setInterval(batteryProcess, BATTERY_CHECK_INTERVAL);
